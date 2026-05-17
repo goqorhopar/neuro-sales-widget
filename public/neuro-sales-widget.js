@@ -186,11 +186,25 @@
     }
   }
   
-  // Экранирование HTML
+  // Экранирование HTML для XSS защиты
   function escapeHtml(text) {
+    if (typeof text !== 'string') return '';
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+  }
+  
+  // Debounce функция для предотвращения частых вызовов
+  function debounce(func, wait) {
+    let timeout;
+    return function executedFunction(...args) {
+      const later = () => {
+        clearTimeout(timeout);
+        func(...args);
+      };
+      clearTimeout(timeout);
+      timeout = setTimeout(later, wait);
+    };
   }
   
   // Инициализация виджета

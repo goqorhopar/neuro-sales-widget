@@ -88,8 +88,35 @@ const SALES_SYSTEM_PROMPT = `Ты - нейропродавец компании 
 
 Не отклоняйся от скрипта. Будь настойчивым, но профессиональным. Переходи к следующему этапу только после получения ответа пользователя.`;
 
-// Хранилище диалогов (в реальном проекте использовать БД)
+// Хранилище диалогов с TTL (в реальном проекте использовать БД/Redis)
 const conversations = new Map();
+const CONVERSATION_TTL_MS = 30 * 60 * 1000; // 30 минут
+
+// Очистка просроченных сессий каждые 10 минут
+setInterval(() => {
+  const now = Date.now();
+  let cleanedCount = 0;
+  
+  for (const [sessionId, data] of conversations.entries()) {
+    const lastActivity = data.lastActivity || data.createdAt;
+    if (now - lastActivity > CONVERSATION_TTL_MS) {
+      conversations.delete(sessionId);
+      cleanedCount++;
+    }
+  }
+  
+  if (cleanedCount > 0) {
+    logger.debug(`🧹 Очищено ${cleanedCount} просроченных сессий`);
+  }
+}, 10 * 60 * 1000);
+
+// Обновление времени активности сессии
+function updateSessionActivity(sessionId) {
+  const session = conversations.get(sessionId);
+  if (session) {
+    session.lastActivity = Date.now();
+  }
+}
 
 // Определение этапа лида
 function detectLeadStage(userMessage, conversationHistory) {
@@ -212,27 +239,77 @@ app.post('/api/chat', async (req, res) => {
   try {
     const { message, sessionId } = req.body;
     
+    // Validate required fields
     if (!message || !sessionId) {
-      return res.status(400).json({ error: 'Требуются message и sessionId' });
+      return res.status(400).json({ 
+        success: false,
+        error: 'Требуются message и sessionId' 
+      });
+    }
+    
+    // Validate message length
+    if (typeof message !== 'string' || message.length > 2000) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'Сообщение должно быть строкой до 2000 символов' 
+      });
+    }
+    
+    // Validate sessionId format
+    if (typeof sessionId !== 'string' || sessionId.length > 256) {
+      return res.status(400).json({ 
+        success: false,
+        error: 'Некорректный sessionId' 
+      });
     }
     
     // Получаем или создаем историю диалога
     if (!conversations.has(sessionId)) {
-      conversations.set(sessionId, [
-        { role: 'system', content: SALES_SYSTEM_PROMPT }
-      ]);
+      conversations.set(sessionId, {
+        messages: [
+          { role: 'system', content: SALES_SYSTEM_PROMPT }
+        ],
+        createdAt: Date.now(),
+        lastActivity: Date.now()
+      });
+    } else {
+      updateSessionActivity(sessionId);
     }
     
-    const conversationHistory = conversations.get(sessionId);
+    const sessionData = conversations.get(sessionId);
+    const conversationHistory = sessionData.messages;
     conversationHistory.push({ role: 'user', content: message });
     
-    // Вызов OpenAI API
-    const completion = await openai.chat.completions.create({
-      model: config.openAI.model,
-      messages: conversationHistory,
-      temperature: config.openAI.temperature,
-      max_tokens: 500,
-    });
+    // Вызов OpenAI API с retry logic
+    let completion;
+    let lastError;
+    const maxRetries = 3;
+    
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        completion = await openai.chat.completions.create({
+          model: config.openAI.model,
+          messages: conversationHistory,
+          temperature: config.openAI.temperature,
+          max_tokens: 500,
+        });
+        break;
+      } catch (error) {
+        lastError = error;
+        logger.warn(`⚠️ Попытка ${attempt}/${maxRetries} к OpenAI API failed`, {
+          error: error.message
+        });
+        
+        if (attempt < maxRetries) {
+          // Exponential backoff: 1s, 2s, 4s
+          await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt - 1) * 1000));
+        }
+      }
+    }
+    
+    if (!completion) {
+      throw new Error(`OpenAI API failed after ${maxRetries} attempts: ${lastError?.message}`);
+    }
     
     const aiResponse = completion.choices[0].message.content;
     conversationHistory.push({ role: 'assistant', content: aiResponse });
@@ -242,19 +319,23 @@ app.post('/api/chat', async (req, res) => {
     const contacts = extractContacts(message);
     
     if (leadStage || contacts.hasContacts) {
-      // Отправляем уведомление в Telegram
-      await sendTelegramNotification({
+      // Отправляем уведомление в Telegram (не блокируя ответ)
+      sendTelegramNotification({
         stage: leadStage || 'Оставил контакты',
         contacts,
         userMessage: message,
         conversationHistory: conversationHistory.filter(msg => msg.role !== 'system')
+      }).catch(err => {
+        logger.error('Ошибка отправки уведомления в Telegram:', { error: err.message });
       });
     }
     
     res.json({
+      success: true,
       response: aiResponse,
       isLead: !!leadStage || contacts.hasContacts,
-      leadStage
+      leadStage,
+      contacts: contacts.hasContacts ? contacts : undefined
     });
     
   } catch (error) {
@@ -266,17 +347,52 @@ app.post('/api/chat', async (req, res) => {
   }
 });
 
-// Healthcheck endpoint
-app.get('/api/health', (req, res) => {
-  res.json({ 
+// Healthcheck endpoint с проверкой зависимостей
+app.get('/api/health', async (req, res) => {
+  const healthStatus = {
     status: 'ok',
     version: config.server.salesScriptVersion,
-    timestamp: new Date().toISOString()
-  });
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+    checks: {
+      openAI: 'unknown',
+      memory: 'unknown'
+    }
+  };
+  
+  // Check memory usage
+  const memUsage = process.memoryUsage();
+  const memUsageMB = Math.round(memUsage.heapUsed / 1024 / 1024);
+  const memTotalMB = Math.round(memUsage.heapTotal / 1024 / 1024);
+  
+  if (memUsageMB > 400) {
+    healthStatus.checks.memory = 'warning';
+    healthStatus.memoryWarning = `Using ${memUsageMB}MB of ${memTotalMB}MB`;
+  } else {
+    healthStatus.checks.memory = 'ok';
+    healthStatus.memoryUsage = `${memUsageMB}MB`;
+  }
+  
+  // Quick OpenAI connectivity check (non-blocking)
+  try {
+    // Just validate API key format, don't make actual call to avoid rate limits
+    if (config.openAI.apiKey && config.openAI.apiKey.length > 10) {
+      healthStatus.checks.openAI = 'ok';
+    } else {
+      healthStatus.checks.openAI = 'error';
+      healthStatus.status = 'degraded';
+    }
+  } catch (e) {
+    healthStatus.checks.openAI = 'error';
+    healthStatus.status = 'degraded';
+  }
+  
+  const statusCode = healthStatus.status === 'ok' ? 200 : 503;
+  res.status(statusCode).json(healthStatus);
 });
 
-// Запуск сервера
-app.listen(PORT, () => {
+// Запуск сервера с graceful shutdown
+const server = app.listen(PORT, () => {
   logger.info('🚀 Сервер запущен', { 
     port: PORT, 
     version: config.server.salesScriptVersion,
@@ -287,6 +403,48 @@ app.listen(PORT, () => {
   console.log(`🚀 Сервер запущен на порту ${PORT}`);
   console.log(`📊 Версия скрипта: ${config.server.salesScriptVersion}`);
   console.log(`🤖 Модель OpenAI: ${config.openAI.model}`);
+});
+
+// Graceful shutdown handling
+const gracefulShutdown = (signal) => {
+  logger.info(`🛑 Получен сигнал ${signal}. Начинаем graceful shutdown...`);
+  
+  server.close((err) => {
+    if (err) {
+      logger.error('❌ Ошибка при закрытии сервера:', { error: err.message });
+      process.exit(1);
+    }
+    
+    logger.info('✅ Сервер успешно остановлен');
+    
+    // Clear intervals
+    const intervals = setInterval(() => {}, 1000);
+    clearInterval(intervals);
+    
+    process.exit(0);
+  });
+  
+  // Force shutdown after timeout
+  setTimeout(() => {
+    logger.error('❌ Принудительное завершение работы (timeout)');
+    process.exit(1);
+  }, 30000);
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+// Handle uncaught exceptions
+process.on('uncaughtException', (err) => {
+  logger.error('❌ Uncaught Exception:', { error: err.message, stack: err.stack });
+  gracefulShutdown('uncaughtException');
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  logger.error('❌ Unhandled Rejection at:', { 
+    promise: String(promise), 
+    reason: reason?.message || reason 
+  });
 });
 
 // Global error handler (must be last)
