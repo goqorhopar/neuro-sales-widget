@@ -1,28 +1,75 @@
 require('dotenv').config();
+
+// Validate configuration on startup
+const { validateConfig } = require('./config');
+const config = validateConfig();
+
 const express = require('express');
 const cors = require('cors');
-const bodyParser = require('body-parser');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const OpenAI = require('openai');
 const axios = require('axios');
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+const { logger } = require('./utils/logger');
+const { errorHandler } = require('./middleware/errorHandler');
+const { rateLimiter } = require('./middleware/rateLimiter');
 
-// Middleware
-app.use(cors());
-app.use(bodyParser.json());
-app.use(express.static('public'));
+const app = express();
+const PORT = config.server.port;
+
+// Security middleware
+app.use(helmet({
+  contentSecurityPolicy: false, // Disable for widget embedding
+  crossOriginEmbedderPolicy: false
+}));
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // limit each IP to 100 requests per windowMs
+  message: {
+    success: false,
+    error: 'Too many requests',
+    message: 'Please try again later'
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.use('/api/', limiter);
+app.use(rateLimiter);
+
+// CORS configuration
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || '*',
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true,
+  maxAge: 86400
+}));
+
+// Body parsing with size limits
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(express.static('public', {
+  maxAge: '1d',
+  etag: true,
+  lastModified: true
+}));
 
 // OpenAI Configuration
 const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
+  apiKey: config.openAI.apiKey,
+  maxRetries: 3,
+  timeout: 30000
 });
 
 // Системный промпт для нейропродавца
-const SALES_SYSTEM_PROMPT = `Ты - нейропродавец компании ${process.env.COMPANY_NAME || 'lidorubov.net'}. Твоя задача - строго следовать скрипту продаж из 6 этапов:
+const SALES_SYSTEM_PROMPT = `Ты - нейропродавец компании ${config.server.companyName}. Твоя задача - строго следовать скрипту продаж из 6 этапов:
 
 1. ПРИВЕТСТВИЕ: Начни с представления и предложи 2 минуты времени
-   "Вас приветствует нейропродавец компании lidorubov.net. Могу предложить вам готовых клиентов в вашей нише. Скажу коротко — это не реклама, а прямые сделки. У вас есть 2 минуты?"
+   "Вас приветствует нейропродавец компании ${config.server.companyName}. Могу предложить вам готовых клиентов в вашей нише. Скажу коротко — это не реклама, а прямые сделки. У вас есть 2 минуты?"
 
 2. АВТОРИТЕТ: Расскажи про кейсы с крупными компаниями
    "Мы работаем с Открытие Банк, BMW, Skillbox, Сбербанком и другими лидерами. 7 лет в нише, и в вашей отрасли у нас есть кейсы с ростом продаж на 30–50% за 2–3 месяца."
@@ -88,13 +135,10 @@ function extractContacts(message) {
 
 // Отправка уведомления в Telegram
 async function sendTelegramNotification(leadData) {
-  if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) {
-    console.log('Telegram не настроен. Лид:', leadData);
+  if (!config.telegram.botToken || config.telegram.chatIds.length === 0) {
+    logger.debug('Telegram не настроен. Лид:', leadData);
     return;
   }
-  
-  // Поддержка нескольких chat_id через запятую
-  const chatIds = process.env.TELEGRAM_CHAT_ID.split(',').map(id => id.trim()).filter(id => id);
   
   const { stage, contacts, userMessage, conversationHistory } = leadData;
   
@@ -104,10 +148,10 @@ async function sendTelegramNotification(leadData) {
     .join('\n');
   
   const contactsInfo = contacts.hasContacts 
-    ? `📞 Телефон: ${contacts.phones.join(', ')}\n📧 Email: ${contacts.emails.join(', ')}`
+    ? `📞 Телефон: ${contacts.phones.join(', ')}\\n📧 Email: ${contacts.emails.join(', ')}`
     : 'Контакты не указаны';
   
-  const message = `🎯 НОВЫЙ ЛИД | ${process.env.COMPANY_NAME || 'lidorubov.net'}
+  const message = `🎯 НОВЫЙ ЛИД | ${config.server.companyName}
 ──────────────
 ⏰ Время: ${new Date().toLocaleString('ru-RU')}
 📊 Этап: ${stage}
@@ -116,27 +160,50 @@ ${contactsInfo}
 📜 История (последние 3 сообщения):
 ${lastMessages}`;
   
-  // Отправка уведомления всем администраторам
-  const sendPromises = chatIds.map(chatId => 
-    axios.post(
-      `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
-      {
-        chat_id: chatId,
-        text: message,
-        parse_mode: 'HTML'
+  // Отправка уведомления всем администраторам с retry logic
+  const sendPromises = config.telegram.chatIds.map(async (chatId) => {
+    const maxRetries = 3;
+    let lastError;
+    
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const response = await axios.post(
+          `https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`,
+          {
+            chat_id: chatId,
+            text: message,
+            parse_mode: 'HTML'
+          },
+          { timeout: 10000 }
+        );
+        
+        logger.info(`✅ Уведомление отправлено в Telegram (chat_id: ${chatId})`);
+        return { success: true, chatId };
+      } catch (error) {
+        lastError = error;
+        logger.warn(`⚠️ Попытка ${attempt}/${maxRetries} failed для chat_id: ${chatId}`, {
+          error: error.message
+        });
+        
+        // Exponential backoff
+        if (attempt < maxRetries) {
+          await new Promise(resolve => setTimeout(resolve, Math.pow(2, attempt) * 1000));
+        }
       }
-    ).catch(error => {
-      console.error(`❌ Ошибка отправки в Telegram (chat_id: ${chatId}):`, error.message);
-      return null;
-    })
-  );
+    }
+    
+    logger.error(`❌ Все попытки отправки в Telegram исчерпаны (chat_id: ${chatId})`, {
+      error: lastError?.message
+    });
+    return { success: false, chatId, error: lastError?.message };
+  });
   
   try {
     const results = await Promise.allSettled(sendPromises);
-    const successCount = results.filter(r => r.status === 'fulfilled' && r.value !== null).length;
-    console.log(`✅ Уведомление отправлено ${successCount} из ${chatIds.length} администраторам`);
+    const successCount = results.filter(r => r.status === 'fulfilled' && r.value?.success).length;
+    logger.info(`📊 Уведомление: ${successCount} из ${config.telegram.chatIds.length} администраторов`);
   } catch (error) {
-    console.error('❌ Критическая ошибка отправки в Telegram:', error.message);
+    logger.error('❌ Критическая ошибка отправки в Telegram:', { error: error.message });
   }
 }
 
@@ -161,9 +228,9 @@ app.post('/api/chat', async (req, res) => {
     
     // Вызов OpenAI API
     const completion = await openai.chat.completions.create({
-      model: process.env.OPENAI_MODEL || 'gpt-4',
+      model: config.openAI.model,
       messages: conversationHistory,
-      temperature: parseFloat(process.env.OPENAI_TEMPERATURE) || 0.3,
+      temperature: config.openAI.temperature,
       max_tokens: 500,
     });
     
@@ -191,10 +258,10 @@ app.post('/api/chat', async (req, res) => {
     });
     
   } catch (error) {
-    console.error('Ошибка в /api/chat:', error);
+    logger.error('Ошибка в /api/chat:', { error: error.message, stack: error.stack });
     res.status(500).json({ 
-      error: 'Ошибка сервера',
-      message: error.message 
+      success: false,
+      error: config.server.env === 'production' ? 'Внутренняя ошибка сервера' : error.message
     });
   }
 });
@@ -203,14 +270,24 @@ app.post('/api/chat', async (req, res) => {
 app.get('/api/health', (req, res) => {
   res.json({ 
     status: 'ok',
-    version: process.env.SALES_SCRIPT_VERSION || '1.0',
+    version: config.server.salesScriptVersion,
     timestamp: new Date().toISOString()
   });
 });
 
 // Запуск сервера
 app.listen(PORT, () => {
+  logger.info('🚀 Сервер запущен', { 
+    port: PORT, 
+    version: config.server.salesScriptVersion,
+    model: config.openAI.model,
+    env: config.server.env
+  });
+  
   console.log(`🚀 Сервер запущен на порту ${PORT}`);
-  console.log(`📊 Версия скрипта: ${process.env.SALES_SCRIPT_VERSION || '1.0'}`);
-  console.log(`🤖 Модель OpenAI: ${process.env.OPENAI_MODEL || 'gpt-4'}`);
+  console.log(`📊 Версия скрипта: ${config.server.salesScriptVersion}`);
+  console.log(`🤖 Модель OpenAI: ${config.openAI.model}`);
 });
+
+// Global error handler (must be last)
+app.use(errorHandler);
