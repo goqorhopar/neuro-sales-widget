@@ -6,8 +6,9 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "nodemon server/index.js",
-    "lint": "eslint server/**/*.js public/**/*.js",
-    "test": "node --test tests/**/*.test.js",
+    "lint": "eslint server/**/*.js public/**/*.js tests/**/*.js",
+    "test": "node tests/config.test.js && node tests/rateLimiter.test.js && node tests/validateRequest.test.js && node tests/api.integration.test.js",
+    "test:coverage": "node --experimental-test-coverage tests/*.test.js",
     "docker:build": "docker build -t neuro-sales-widget .",
     "docker:run": "docker run -d --env-file .env -p 3000:3000 neuro-sales-widget",
     "healthcheck": "curl -f http://localhost:3000/api/health || exit 1"
@@ -35,6 +36,7 @@
     "openai": "^4.20.0"
   },
   "devDependencies": {
+    "eslint": "^8.56.0",
     "nodemon": "^3.0.2"
   }
 }
